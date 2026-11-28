@@ -3,14 +3,13 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -244,41 +243,51 @@ func main() {
 	logger.Info("agent completed successfully")
 }
 
-// loadCustomCACert loads custom CA certificate for corporate proxies/SSL inspection.
-// Supports environments like Zscaler, Palo Alto, Cisco Umbrella, etc.
-func loadCustomCACert(logger *zap.Logger) error {
-	const caCertPath = "/usr/local/share/ca-certificates/keeper-ca.crt"
+// customCACertPath is where the webhook mounts the CA from keeper.security/ca-cert-secret or
+// keeper.security/ca-cert-configmap.
+const customCACertPath = "/usr/local/share/ca-certificates/keeper-ca.crt"
 
-	// Check if custom CA cert exists
-	certPEM, err := os.ReadFile(caCertPath)
+// defaultLinuxCertDirs are the directories Go reads system certificates from on Linux. Setting
+// SSL_CERT_DIR replaces this list, so they are kept alongside the custom CA's directory.
+var defaultLinuxCertDirs = []string{"/etc/ssl/certs", "/etc/pki/tls/certs"}
+
+// loadCustomCACert trusts the custom CA for corporate proxies and SSL inspection (Zscaler,
+// Palo Alto, Cisco Umbrella, ...), if one is mounted.
+func loadCustomCACert(logger *zap.Logger) error {
+	return trustCustomCA(logger, customCACertPath)
+}
+
+// trustCustomCA adds the CA certificate at path to the process's system root pool, so every
+// TLS client that relies on the system roots trusts it. That includes clients that build their
+// own http.Transport, as the KSM Go SDK does since 1.7.0, which is why replacing
+// http.DefaultTransport is not enough. Go loads the system roots once, on first use, from the
+// default bundle plus SSL_CERT_DIR, so this must run before anything makes a TLS connection.
+// A missing file is not an error: no custom CA is configured.
+func trustCustomCA(logger *zap.Logger, path string) error {
+	certPEM, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			// No custom CA cert configured - this is normal
 			return nil
 		}
-		return err
+		return fmt.Errorf("read custom CA certificate %s: %w", path, err)
+	}
+	if !x509.NewCertPool().AppendCertsFromPEM(certPEM) {
+		return fmt.Errorf("custom CA certificate %s contains no PEM certificates", path)
 	}
 
-	logger.Info("loading custom CA certificate", zap.String("path", caCertPath))
+	logger.Info("loading custom CA certificate", zap.String("path", path))
 
-	// Get system cert pool
-	rootCAs, err := x509.SystemCertPool()
-	if err != nil {
-		// If system pool fails, create new pool
-		rootCAs = x509.NewCertPool()
+	dirs := []string{filepath.Dir(path)}
+	if existing := os.Getenv("SSL_CERT_DIR"); existing != "" {
+		dirs = append(dirs, existing)
+	} else {
+		dirs = append(dirs, defaultLinuxCertDirs...)
 	}
-
-	// Append custom CA cert
-	if !rootCAs.AppendCertsFromPEM(certPEM) {
-		return err
+	if err := os.Setenv("SSL_CERT_DIR", strings.Join(dirs, ":")); err != nil {
+		return fmt.Errorf("set SSL_CERT_DIR: %w", err)
 	}
-
-	// Configure default HTTP transport with custom cert pool
-	http.DefaultTransport = &http.Transport{
-		TLSClientConfig: &tls.Config{
-			RootCAs:    rootCAs,
-			MinVersion: tls.VersionTLS12,
-		},
+	if _, err := x509.SystemCertPool(); err != nil {
+		return fmt.Errorf("load system certificate pool: %w", err)
 	}
 
 	logger.Info("custom CA certificate loaded successfully")

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3] - 2026-11-28
+
+### Fixed
+
+- The custom CA from `keeper.security/ca-cert-secret` / `keeper.security/ca-cert-configmap` was ignored in 0.12.2, so the sidecar failed with `x509: certificate signed by unknown authority` behind TLS-inspecting proxies. The Keeper Secrets Manager Go SDK 1.7.0 builds its own HTTP transport, which the sidecar's previous approach did not reach. The CA is now added to the system trust store, which every client uses, including the AWS, GCP and Azure clients that fetch the KSM config for cloud authentication
+- A custom CA file without a valid PEM certificate is reported as an error instead of being skipped silently
+
 ## [0.12.2] - 2026-11-24
 
 ### Security
