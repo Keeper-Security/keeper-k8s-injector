@@ -134,3 +134,11 @@ func RecordRefreshCycle(success bool) {
 	}
 	RefreshCyclesTotal.WithLabelValues(result).Inc()
 }
+
+// WebhookCollectors are the webhook's metrics. promauto registers them with the default
+// Prometheus registry, which the sidecar serves; the webhook's metrics endpoint is
+// controller-runtime's server, which serves its own registry, so the webhook registers these
+// there as well.
+func WebhookCollectors() []prometheus.Collector {
+	return []prometheus.Collector{MutationsTotal, MutationDuration, SecretsInjected}
+}

@@ -26,7 +26,7 @@ LDFLAGS := -w -s \
 # Docker run command for dev container
 DOCKER_RUN = docker run --rm -v $(PWD):/app -w /app $(DEV_IMAGE)
 
-.PHONY: all build test clean docker-build docker-push dev-image
+.PHONY: all build test clean docker-build docker-push dev-image e2e e2e-cleanup
 
 all: build
 
@@ -127,6 +127,32 @@ dev-deploy: docker-build
 dev-cleanup:
 	@echo "Deleting Kind cluster..."
 	kind delete cluster --name keeper-injector-dev
+
+# End-to-end tests on Kind against a real Keeper vault (see TESTING.md). Needs kind, kubectl,
+# docker and Go on the host, and E2E_KSM_CONFIG (base64 KSM config of the e2e test app).
+E2E_CLUSTER ?= keeper-e2e
+E2E_IMAGES = keeper/injector-webhook:e2e keeper/injector-sidecar:e2e busybox:1.37 mitmproxy/mitmproxy:12
+e2e:
+	@test -n "$$E2E_KSM_CONFIG" || { echo "E2E_KSM_CONFIG is required (base64 KSM config of the e2e test application)"; exit 1; }
+	kind get clusters | grep -qx $(E2E_CLUSTER) || kind create cluster --name $(E2E_CLUSTER) --wait 120s
+	docker build -f Dockerfile.webhook -t keeper/injector-webhook:e2e --build-arg VERSION=e2e .
+	docker build -f Dockerfile.sidecar -t keeper/injector-sidecar:e2e --build-arg VERSION=e2e .
+	docker pull busybox:1.37
+	docker pull mitmproxy/mitmproxy:12
+	@# Load single-platform archives: kind load docker-image fails on multi-arch images
+	@# under Docker's containerd image store ("content digest ... not found").
+	@set -e; for img in $(E2E_IMAGES); do \
+		docker save --platform linux/$$(go env GOARCH) -o .e2e-image.tar $$img; \
+		kind load image-archive --name $(E2E_CLUSTER) .e2e-image.tar; done
+	rm -f .e2e-image.tar
+	CONTEXT=kind-$(E2E_CLUSTER) TAG=e2e test/e2e/deploy.sh
+	E2E_MITM_IP=$$(CONTEXT=kind-$(E2E_CLUSTER) CA_OUT=$(CURDIR)/.e2e-mitm-ca.crt test/e2e/mitm.sh) \
+	E2E_MITM_CA_FILE=$(CURDIR)/.e2e-mitm-ca.crt E2E_KUBE_CONTEXT=kind-$(E2E_CLUSTER) \
+		go test -tags e2e -count=1 -timeout 20m -v ./test/e2e/
+
+e2e-cleanup:
+	kind delete cluster --name $(E2E_CLUSTER)
+	rm -f .e2e-mitm-ca.crt
 
 ## Generate targets
 

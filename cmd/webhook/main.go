@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/keeper-security/keeper-k8s-injector/pkg/customca"
+	"github.com/keeper-security/keeper-k8s-injector/pkg/metrics"
 	"github.com/keeper-security/keeper-k8s-injector/pkg/webhook"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -14,6 +16,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	ctrlwebhook "sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -45,7 +49,7 @@ func main() {
 		showVersion          bool
 	)
 
-	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
+	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metrics endpoint binds to (\"0\" disables it).")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
 	flag.StringVar(&certDir, "cert-dir", "/etc/webhook/certs", "Directory containing TLS certificates.")
@@ -71,10 +75,24 @@ func main() {
 		zap.String("sidecarImage", sidecarImage),
 		zap.String("certDir", certDir))
 
+	// Trust a custom CA for the Keeper calls made at admission (K8s Secret and env-var
+	// injection), before anything opens a TLS connection.
+	if path := os.Getenv(envCACertFile); path != "" {
+		if _, statErr := os.Stat(path); statErr != nil {
+			logger.Warn("custom CA certificate not readable", zap.String("path", path), zap.Error(statErr))
+		} else if caErr := customca.Trust(logger, path); caErr != nil {
+			logger.Warn("failed to load custom CA certificate", zap.Error(caErr))
+		}
+	}
+
+	// Expose the webhook's own metrics on the manager's metrics endpoint.
+	ctrlmetrics.Registry.MustRegister(metrics.WebhookCollectors()...)
+
 	// Create manager
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		HealthProbeBindAddress: probeAddr,
+		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "keeper-injector-leader",
 		WebhookServer: ctrlwebhook.NewServer(ctrlwebhook.Options{
@@ -87,16 +105,17 @@ func main() {
 	}
 
 	// Configure webhook
-	webhookCfg := &webhook.WebhookConfig{
-		SidecarImage:           sidecarImage,
-		SidecarImagePullPolicy: corev1.PullIfNotPresent,
-		DefaultRefreshInterval: getEnvOrDefault("KEEPER_REFRESH_INTERVAL", "5m"),
-		ExcludedNamespaces:     []string{"kube-system", "kube-public", "kube-node-lease"},
-		CPURequest:             getEnvOrDefault("KEEPER_SIDECAR_CPU_REQUEST", "10m"),
-		MemoryRequest:          getEnvOrDefault("KEEPER_SIDECAR_MEMORY_REQUEST", "32Mi"),
-		CPULimit:               getEnvOrDefault("KEEPER_SIDECAR_CPU_LIMIT", "50m"),
-		MemoryLimit:            getEnvOrDefault("KEEPER_SIDECAR_MEMORY_LIMIT", "64Mi"),
+	webhookCfg, err := webhookConfigFromEnv(sidecarImage, os.LookupEnv)
+	if err != nil {
+		logger.Fatal("invalid configuration", zap.Error(err))
 	}
+	logger.Info("webhook configuration",
+		zap.Strings("excludedNamespaces", webhookCfg.ExcludedNamespaces),
+		zap.String("defaultRefreshInterval", webhookCfg.DefaultRefreshInterval),
+		zap.Bool("defaultFailOnError", webhookCfg.DefaultFailOnError),
+		zap.String("defaultKSMConfig", webhookCfg.DefaultAuthSecretName),
+		zap.String("sidecarImagePullPolicy", string(webhookCfg.SidecarImagePullPolicy)),
+		zap.String("metricsBindAddress", metricsAddr))
 
 	// Create decoder for webhook
 	decoder := admission.NewDecoder(scheme)
@@ -150,11 +169,4 @@ func setupLogger(level, format string) *zap.Logger {
 		panic(err)
 	}
 	return logger
-}
-
-func getEnvOrDefault(key, defaultValue string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return defaultValue
 }

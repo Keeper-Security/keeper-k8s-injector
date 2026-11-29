@@ -689,6 +689,9 @@ helm install keeper-injector keeper/keeper-injector -f values.yaml
 
 ### Custom Values
 
+`excludedNamespaces`, `defaults.*`, `sidecarResources`, `sidecar.pullPolicy` and `metrics.port`
+take effect from chart 0.13.0; earlier versions rendered them but the webhook ignored them.
+
 ```yaml
 # values.yaml
 
@@ -730,10 +733,17 @@ excludedNamespaces:
   - monitoring
   - istio-system
 
-# Default settings for all pods (can be overridden per-pod)
+# Default settings for pods that don't set the annotation (annotations always win)
 defaults:
+  authSecretName: "keeper-credentials"  # KSM config Secret when a pod sets no keeper.security/ksm-config; must exist in the pod's namespace
   refreshInterval: "10m"
   failOnError: true
+
+# CA the webhook trusts for the Keeper calls it makes at admission (K8s Secret and env-var
+# injection), e.g. behind Zscaler. See corporate-proxy.md.
+caCert:
+  configMap: corporate-ca   # or secret: corporate-ca
+  key: ca.crt
 
 # Prometheus metrics
 metrics:

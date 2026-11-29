@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - UNRELEASED
+
+### Added
+
+- The webhook reads its settings from the environment, which the Helm chart (0.13.0) sets from its values: `excludedNamespaces`, `defaults.authSecretName`, `defaults.refreshInterval`, `defaults.failOnError`, `sidecarResources`, `sidecar.pullPolicy` and `metrics.port` now take effect. Invalid values stop the webhook at startup with a message naming the setting
+- `defaults.authSecretName` (`KEEPER_DEFAULT_KSM_CONFIG`) lets pods omit `keeper.security/ksm-config`
+- The webhook can trust a custom CA (`KEEPER_CA_CERT_FILE`, chart value `caCert`) for the Keeper calls it makes during K8s Secret and env-var injection behind TLS-inspecting proxies
+
+### Changed
+
+- A record that is not found, or that matches several records in strict mode, is reported as such and no longer retried; it was retried three times and the error sometimes said `keeper API unavailable`
+- `format: env` output lists keys in sorted order, so the file only changes when a value does
+
+### Fixed
+
+- The webhook's `keeper_injector_*` metrics were never exposed on its metrics endpoint; the metrics table in `docs/production.md` listed names that did not exist
+
 ## [0.12.3] - 2026-11-28
 
 ### Fixed

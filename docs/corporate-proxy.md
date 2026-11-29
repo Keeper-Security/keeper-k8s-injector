@@ -89,6 +89,19 @@ kubectl logs pod/my-app -c keeper-secrets-sidecar | grep "custom CA certificate"
 # {"level":"info","msg":"custom CA certificate loaded successfully"}
 ```
 
+
+### Step 4: Give the webhook the CA too (K8s Secret and env-var injection)
+
+With `keeper.security/inject-as-k8s-secret` or `keeper.security/inject-env-vars`, the webhook
+fetches from Keeper itself while admitting the pod, so it needs the CA as well. Since chart 0.13.0,
+create the ConfigMap or Secret in the injector's namespace and point the chart at it:
+
+```bash
+kubectl create configmap zscaler-ca --from-file=ca.crt=zscaler-root-ca.pem -n keeper-security
+helm upgrade keeper-injector keeper/keeper-injector -n keeper-security --reuse-values \
+  --set caCert.configMap=zscaler-ca
+```
+
 ---
 
 ## Palo Alto Networks Configuration

@@ -173,3 +173,24 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("MaxDelay = %v, want 5s", cfg.MaxDelay)
 	}
 }
+
+func TestWithRetry_PermanentErrorIsNotRetried(t *testing.T) {
+	want := errors.New("no record found with title: x")
+	calls := 0
+	err := WithRetry(context.Background(), Config{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}, func() error {
+		calls++
+		return Permanent(want)
+	})
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+	if err != want {
+		t.Fatalf("err = %v, want the unwrapped original error", err)
+	}
+}
+
+func TestPermanent_Nil(t *testing.T) {
+	if Permanent(nil) != nil {
+		t.Fatal("Permanent(nil) must be nil")
+	}
+}

@@ -141,11 +141,11 @@ func (c *Client) GetSecretByTitle(ctx context.Context, title string) (*SecretDat
 	}
 
 	if len(matches) == 0 {
-		return nil, fmt.Errorf("no record found with title: %s", title)
+		return nil, notFoundf("no record found with title: %s", title)
 	}
 
 	if len(matches) > 1 && c.strictMatch {
-		return nil, fmt.Errorf("multiple records (%d) found with title: %s (strict mode enabled)", len(matches), title)
+		return nil, ambiguousf("multiple records (%d) found with title: %s (strict mode enabled)", len(matches), title)
 	}
 
 	if len(matches) > 1 {
@@ -170,7 +170,7 @@ func (c *Client) GetSecretByUID(ctx context.Context, uid string) (*SecretData, e
 	}
 
 	if len(records) == 0 {
-		return nil, fmt.Errorf("no record found with UID: %s", uid)
+		return nil, notFoundf("no record found with UID: %s", uid)
 	}
 
 	return c.recordToSecretData(records[0])
@@ -238,7 +238,7 @@ func (c *Client) GetFileContent(ctx context.Context, nameOrUID, fileName string)
 		return nil, err
 	}
 	if len(records) == 0 {
-		return nil, fmt.Errorf("record not found: %s", nameOrUID)
+		return nil, notFoundf("record not found: %s", nameOrUID)
 	}
 
 	record := records[0]
@@ -434,7 +434,7 @@ func (c *Client) GetNotation(ctx context.Context, notation string) ([]byte, erro
 		}
 
 		if matchedRecord == nil {
-			return nil, fmt.Errorf("no record found with name '%s' in folder path '%s'", np.recordName, np.folderPath)
+			return nil, notFoundf("no record found with name '%s' in folder path '%s'", np.recordName, np.folderPath)
 		}
 
 		// If no selector, return entire record as JSON
@@ -520,11 +520,15 @@ func (c *Client) GetNotation(ctx context.Context, notation string) ([]byte, erro
 	// Not a folder path notation - use original SDK method
 	results, err := c.sm.GetNotationResults(notation)
 	if err != nil {
+		// The SDK reports an unknown record in a notation only as text.
+		if strings.Contains(err.Error(), "no records match") {
+			return nil, &lookupError{kind: ErrRecordNotFound, msg: "notation query failed: " + err.Error()}
+		}
 		return nil, fmt.Errorf("notation query failed: %w", err)
 	}
 
 	if len(results) == 0 {
-		return nil, fmt.Errorf("notation query returned no results: %s", notation)
+		return nil, notFoundf("notation query returned no results: %s", notation)
 	}
 
 	// If single result, return as-is
@@ -680,11 +684,11 @@ func (c *Client) GetSecretByPath(ctx context.Context, folderPath, recordName str
 	}
 
 	if len(matches) == 0 {
-		return nil, fmt.Errorf("no record found with name '%s' in folder path '%s'", recordName, folderPath)
+		return nil, notFoundf("no record found with name '%s' in folder path '%s'", recordName, folderPath)
 	}
 
 	if len(matches) > 1 && c.strictMatch {
-		return nil, fmt.Errorf("multiple records (%d) found with name '%s' in folder '%s' (strict mode enabled)", len(matches), recordName, folderPath)
+		return nil, ambiguousf("multiple records (%d) found with name '%s' in folder '%s' (strict mode enabled)", len(matches), recordName, folderPath)
 	}
 
 	if len(matches) > 1 {

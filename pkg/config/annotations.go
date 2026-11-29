@@ -178,7 +178,30 @@ type InjectionConfig struct {
 }
 
 // ParseAnnotations extracts injection configuration from pod annotations
+// Defaults are cluster-wide values (set through the Helm chart) for pods that don't set the
+// corresponding annotation. A pod's annotations always take precedence.
+type Defaults struct {
+	// KSMConfig is the Secret with the KSM config, used when neither keeper.security/ksm-config
+	// nor keeper.security/auth-secret is set. It must exist in the pod's namespace.
+	KSMConfig string
+	// RefreshInterval is used when keeper.security/refresh-interval is not set.
+	RefreshInterval string
+	// FailOnError is used when keeper.security/fail-on-error is not set.
+	FailOnError bool
+}
+
+// BuiltinDefaults are the defaults when nothing is configured cluster-wide.
+func BuiltinDefaults() Defaults {
+	return Defaults{RefreshInterval: DefaultRefreshInterval, FailOnError: true}
+}
+
+// ParseAnnotations parses a pod's injection annotations with the built-in defaults.
 func ParseAnnotations(pod *corev1.Pod) (*InjectionConfig, error) {
+	return ParseAnnotationsWithDefaults(pod, BuiltinDefaults())
+}
+
+// ParseAnnotationsWithDefaults parses a pod's injection annotations, filling unset values from d.
+func ParseAnnotationsWithDefaults(pod *corev1.Pod, d Defaults) (*InjectionConfig, error) {
 	annotations := pod.Annotations
 	if annotations == nil {
 		return &InjectionConfig{Enabled: false}, nil
@@ -190,12 +213,15 @@ func ParseAnnotations(pod *corev1.Pod) (*InjectionConfig, error) {
 		return &InjectionConfig{Enabled: false}, nil
 	}
 
+	if d.RefreshInterval == "" {
+		d.RefreshInterval = DefaultRefreshInterval
+	}
 	config := &InjectionConfig{
 		Enabled:         true,
 		AuthMethod:      "secret",
-		RefreshInterval: DefaultRefreshInterval,
+		RefreshInterval: d.RefreshInterval,
 		InitOnly:        false,
-		FailOnError:     true,
+		FailOnError:     d.FailOnError,
 		StrictLookup:    false,
 	}
 
@@ -204,6 +230,8 @@ func ParseAnnotations(pod *corev1.Pod) (*InjectionConfig, error) {
 		config.AuthSecretName = authSecret
 	} else if legacy, ok := annotations[AnnotationAuthSecretLegacy]; ok {
 		config.AuthSecretName = legacy
+	} else {
+		config.AuthSecretName = d.KSMConfig
 	}
 	if v, ok := annotations[AnnotationHealthPort]; ok {
 		port, err := strconv.Atoi(strings.TrimSpace(v))

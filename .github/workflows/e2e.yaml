@@ -1,0 +1,80 @@
+# End-to-end tests on Kind against a real Keeper vault (see TESTING.md).
+#
+# Uses the E2E_KSM_CONFIG secret: the base64 KSM config of the dedicated e2e test application,
+# which has read-only access to dummy fixture records. Fork pull requests don't receive
+# secrets, so the job is skipped there; Dependabot pull requests read the Dependabot secret
+# of the same name.
+
+name: E2E
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27.4"
+  KIND_CLUSTER: keeper-e2e
+
+jobs:
+  e2e:
+    name: E2E (Kind)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      E2E_KSM_CONFIG: ${{ secrets.E2E_KSM_CONFIG }}
+    steps:
+      - name: Skip without the e2e secret
+        if: env.E2E_KSM_CONFIG == ''
+        run: echo "::notice::E2E_KSM_CONFIG is not available to this run (fork pull request?); skipping e2e tests"
+
+      - name: Checkout
+        if: env.E2E_KSM_CONFIG != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        if: env.E2E_KSM_CONFIG != ''
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Create Kind cluster
+        if: env.E2E_KSM_CONFIG != ''
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: ${{ env.KIND_CLUSTER }}
+
+      - name: Build images and load them into Kind
+        if: env.E2E_KSM_CONFIG != ''
+        run: |
+          docker build -q -f Dockerfile.webhook -t keeper/injector-webhook:e2e --build-arg VERSION=e2e --build-arg "GIT_COMMIT=${GITHUB_SHA::7}" .
+          docker build -q -f Dockerfile.sidecar -t keeper/injector-sidecar:e2e --build-arg VERSION=e2e --build-arg "GIT_COMMIT=${GITHUB_SHA::7}" .
+          docker pull -q busybox:1.37
+          docker pull -q mitmproxy/mitmproxy:12
+          kind load docker-image --name "$KIND_CLUSTER" keeper/injector-webhook:e2e keeper/injector-sidecar:e2e busybox:1.37 mitmproxy/mitmproxy:12
+
+      - name: Deploy the injector and the TLS-intercepting proxy
+        if: env.E2E_KSM_CONFIG != ''
+        run: |
+          CONTEXT="kind-$KIND_CLUSTER" TAG=e2e test/e2e/deploy.sh
+          echo "E2E_MITM_IP=$(CONTEXT="kind-$KIND_CLUSTER" CA_OUT="$RUNNER_TEMP/mitm-ca.crt" test/e2e/mitm.sh)" >> "$GITHUB_ENV"
+          echo "E2E_MITM_CA_FILE=$RUNNER_TEMP/mitm-ca.crt" >> "$GITHUB_ENV"
+
+      - name: Run e2e tests
+        if: env.E2E_KSM_CONFIG != ''
+        env:
+          E2E_KUBE_CONTEXT: kind-${{ env.KIND_CLUSTER }}
+        run: go test -tags e2e -count=1 -timeout 20m -v ./test/e2e/
+
+      - name: Webhook logs
+        if: failure() && env.E2E_KSM_CONFIG != ''
+        run: kubectl --context "kind-$KIND_CLUSTER" -n keeper-security logs deployment/keeper-injector --tail=200
