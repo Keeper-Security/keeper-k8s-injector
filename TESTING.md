@@ -14,6 +14,29 @@ docker run --rm \
   golang:1.25.6 sh -c "update-ca-certificates 2>/dev/null && go test ./..."
 ```
 
+## End-to-End Tests
+
+`test/e2e` runs real pods through the deployed webhook on a Kind cluster and checks what lands
+in them, fetched from a real Keeper vault: every injection mode (files, single fields, notation,
+templates, env format, file attachments, folders, env vars, K8s Secrets), sidecar refresh and
+K8s Secret rotation, error handling, and the custom CA behind a TLS-intercepting proxy.
+
+The tests read a dedicated e2e test application: `E2E_KSM_CONFIG` is its base64 KSM config. The
+application has read-only access to dummy fixture records (`e2e-login`, `e2e-db`, two `e2e-dup`,
+`e2e-file` with `e2e.txt`, and `e2e-nested` in the `sub` subfolder); the expected values are in
+`test/e2e/e2e_test.go`.
+
+```bash
+E2E_KSM_CONFIG=$(cat e2e-ksm-config.b64) make e2e   # creates the Kind cluster keeper-e2e if needed
+make e2e-cleanup
+```
+
+`make e2e` builds both images, loads them into Kind, deploys `deploy/install.yaml` with them
+(`test/e2e/deploy.sh` replaces cert-manager with a self-signed certificate), deploys mitmproxy as a
+TLS-intercepting proxy (`test/e2e/mitm.sh`), and runs `go test -tags e2e ./test/e2e/` on the host.
+CI runs the same steps in `.github/workflows/e2e.yaml` with the `E2E_KSM_CONFIG` repository secret;
+the job is skipped for fork pull requests, which don't receive secrets.
+
 ## Integration Tests
 
 Integration tests use real Keeper vault credentials and make actual API calls.

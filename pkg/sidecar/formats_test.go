@@ -137,3 +137,21 @@ func TestFormatAsYAML_ComplexTypes(t *testing.T) {
 		t.Errorf("missing bool in YAML")
 	}
 }
+
+// Env output must be byte-for-byte stable, so the file only changes when a value does.
+func TestFormatAsEnv_SortedAndStable(t *testing.T) {
+	data := map[string]interface{}{}
+	for _, k := range []string{"zeta", "alpha", "mu", "beta", "omega", "kappa", "delta", "pi"} {
+		data[k] = "v-" + k
+	}
+	first := string(formatAsEnv(data))
+	want := "ALPHA=v-alpha\nBETA=v-beta\nDELTA=v-delta\nKAPPA=v-kappa\nMU=v-mu\nOMEGA=v-omega\nPI=v-pi\nZETA=v-zeta\n"
+	if first != want {
+		t.Fatalf("got\n%s\nwant\n%s", first, want)
+	}
+	for i := 0; i < 50; i++ {
+		if got := string(formatAsEnv(data)); got != first {
+			t.Fatalf("output changed between calls:\n%s\nvs\n%s", got, first)
+		}
+	}
+}

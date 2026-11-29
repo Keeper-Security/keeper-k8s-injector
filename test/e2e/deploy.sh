@@ -1,166 +1,40 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Deploys deploy/install.yaml with locally built images for the e2e suite.
+# Only cert-manager is replaced (by a self-signed certificate); the rest of the manifest is used as-is.
+#   CONTEXT  kube context (default kind-keeper-e2e)
+#   TAG      image tag of keeper/injector-webhook and keeper/injector-sidecar (default e2e)
+set -euo pipefail
+CONTEXT=${CONTEXT:-kind-keeper-e2e}
+TAG=${TAG:-e2e}
+NS=keeper-security
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+K=(kubectl --context "$CONTEXT")
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
-NAMESPACE=${NAMESPACE:-keeper-system}
-CONTEXT=${CONTEXT:-kind-keeper-test}
+python3 - "$ROOT/deploy/install.yaml" "$TAG" > "$TMP/manifest.yaml" <<'PY'
+import re, sys
+text, tag = open(sys.argv[1]).read(), sys.argv[2]
+docs = [d for d in re.split(r'^---\s*$', text, flags=re.M) if d.strip() and 'cert-manager.io/v1' not in d]
+out = '\n---\n'.join(docs)
+out = re.sub(r'^\s*cert-manager\.io/inject-ca-from:.*\n', '', out, flags=re.M)
+out = re.sub(r'(keeper/injector-(?:webhook|sidecar)):[\w.-]+', r'\1:' + tag, out)
+print(out)
+PY
 
-echo "Creating namespace..."
-kubectl --context $CONTEXT create namespace $NAMESPACE --dry-run=client -o yaml | kubectl --context $CONTEXT apply -f -
+SVC=keeper-injector-webhook
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=keeper-injector-e2e-ca" \
+  -keyout "$TMP/ca.key" -out "$TMP/ca.crt" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=$SVC.$NS.svc" -keyout "$TMP/tls.key" -out "$TMP/tls.csr" 2>/dev/null
+printf 'subjectAltName=DNS:%s,DNS:%s.%s,DNS:%s.%s.svc,DNS:%s.%s.svc.cluster.local\n' $SVC $SVC $NS $SVC $NS $SVC $NS > "$TMP/ext.cnf"
+openssl x509 -req -days 2 -in "$TMP/tls.csr" -CA "$TMP/ca.crt" -CAkey "$TMP/ca.key" -CAcreateserial \
+  -extfile "$TMP/ext.cnf" -out "$TMP/tls.crt" 2>/dev/null
 
-echo "Generating self-signed certificates..."
-TMPDIR=$(mktemp -d)
-cd $TMPDIR
-
-# Generate CA
-openssl genrsa -out ca.key 2048
-openssl req -new -x509 -days 365 -key ca.key -subj "/CN=keeper-injector-ca" -out ca.crt
-
-# Generate server certificate
-openssl req -newkey rsa:2048 -nodes -keyout server.key -subj "/CN=keeper-injector.$NAMESPACE.svc" -out server.csr
-
-# Create extension file for SAN
-cat > extfile.cnf << EOF
-subjectAltName = DNS:keeper-injector,DNS:keeper-injector.$NAMESPACE,DNS:keeper-injector.$NAMESPACE.svc,DNS:keeper-injector.$NAMESPACE.svc.cluster.local
-EOF
-
-openssl x509 -req -extfile extfile.cnf -days 365 -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt
-
-# Create TLS secret
-kubectl --context $CONTEXT -n $NAMESPACE create secret tls keeper-injector-tls \
-  --cert=server.crt --key=server.key --dry-run=client -o yaml | kubectl --context $CONTEXT apply -f -
-
-# Get CA bundle for webhook config
-CA_BUNDLE=$(base64 -w0 < ca.crt)
-
-cd -
-rm -rf $TMPDIR
-
-echo "Deploying webhook..."
-cat << EOF | kubectl --context $CONTEXT apply -f -
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: keeper-injector
-  namespace: $NAMESPACE
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: keeper-injector
-rules:
-- apiGroups: [""]
-  resources: ["pods", "secrets"]
-  verbs: ["get", "list", "watch"]
-- apiGroups: [""]
-  resources: ["events"]
-  verbs: ["create", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: keeper-injector
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: keeper-injector
-subjects:
-- kind: ServiceAccount
-  name: keeper-injector
-  namespace: $NAMESPACE
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: keeper-injector
-  namespace: $NAMESPACE
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: keeper-injector
-  template:
-    metadata:
-      labels:
-        app: keeper-injector
-    spec:
-      serviceAccountName: keeper-injector
-      containers:
-      - name: webhook
-        image: keeper/injector-webhook:dev
-        imagePullPolicy: Never
-        args:
-        - --cert-dir=/etc/webhook/certs
-        - --sidecar-image=keeper/injector-sidecar:dev
-        - --log-level=debug
-        - --log-format=console
-        ports:
-        - containerPort: 9443
-          name: https
-        - containerPort: 8081
-          name: health
-        volumeMounts:
-        - name: certs
-          mountPath: /etc/webhook/certs
-          readOnly: true
-        livenessProbe:
-          httpGet:
-            path: /healthz
-            port: 8081
-          initialDelaySeconds: 5
-          periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /readyz
-            port: 8081
-          initialDelaySeconds: 5
-          periodSeconds: 10
-      volumes:
-      - name: certs
-        secret:
-          secretName: keeper-injector-tls
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: keeper-injector
-  namespace: $NAMESPACE
-spec:
-  selector:
-    app: keeper-injector
-  ports:
-  - port: 443
-    targetPort: 9443
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: MutatingWebhookConfiguration
-metadata:
-  name: keeper-injector
-webhooks:
-- name: keeper.security.injector
-  admissionReviewVersions: ["v1"]
-  clientConfig:
-    service:
-      name: keeper-injector
-      namespace: $NAMESPACE
-      path: /mutate-pods
-    caBundle: $CA_BUNDLE
-  rules:
-  - operations: ["CREATE"]
-    apiGroups: [""]
-    apiVersions: ["v1"]
-    resources: ["pods"]
-  failurePolicy: Ignore
-  sideEffects: None
-  namespaceSelector:
-    matchExpressions:
-    - key: keeper.security/inject
-      operator: NotIn
-      values: ["disabled"]
-EOF
-
-echo "Waiting for deployment to be ready..."
-kubectl --context $CONTEXT -n $NAMESPACE rollout status deployment/keeper-injector --timeout=120s
-
-echo "Webhook deployed successfully!"
-kubectl --context $CONTEXT -n $NAMESPACE get pods
+"${K[@]}" apply -f "$TMP/manifest.yaml" >/dev/null
+"${K[@]}" -n $NS create secret generic keeper-injector-tls --type=kubernetes.io/tls \
+  --from-file=tls.crt="$TMP/tls.crt" --from-file=tls.key="$TMP/tls.key" --from-file=ca.crt="$TMP/ca.crt" \
+  --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
+CA_BUNDLE=$(base64 < "$TMP/ca.crt" | tr -d '\n')
+"${K[@]}" patch mutatingwebhookconfiguration keeper-injector --type=json \
+  -p "[{\"op\":\"add\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"$CA_BUNDLE\"}]" >/dev/null
+"${K[@]}" -n $NS rollout restart deployment/keeper-injector >/dev/null
+"${K[@]}" -n $NS rollout status deployment/keeper-injector --timeout=180s

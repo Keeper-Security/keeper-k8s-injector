@@ -1,4 +1,4 @@
-package main
+package customca
 
 import (
 	"crypto/ecdsa"
@@ -27,9 +27,9 @@ import (
 // (this test binary re-executed with CA_TEST_CHILD set).
 const caTestChildEnv = "CA_TEST_CHILD"
 
-// TestTrustCustomCA_FreshTransport is the regression test for the custom CA being ignored by
+// TestTrust_FreshTransport is the regression test for the custom CA being ignored by
 // clients that build their own http.Transport (the KSM Go SDK does since 1.7.0).
-func TestTrustCustomCA_FreshTransport(t *testing.T) {
+func TestTrust_FreshTransport(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("SSL_CERT_DIR is how Go loads system roots on Linux, where the sidecar runs")
 	}
@@ -53,11 +53,11 @@ func TestTrustCustomCA_FreshTransport(t *testing.T) {
 		mode     string
 		wantFail bool
 	}{
-		{mode: "trust", wantFail: false},   // with the custom CA trusted, a fresh transport connects
+		{mode: "trust", wantFail: false},  // with the custom CA trusted, a fresh transport connects
 		{mode: "control", wantFail: true}, // without it, the same request fails: the test server is untrusted
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestTrustCustomCA_FreshTransport$", "-test.v")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestTrust_FreshTransport$", "-test.v")
 			cmd.Env = append(os.Environ(), caTestChildEnv+"="+tc.mode, "CA_TEST_PATH="+caPath, "CA_TEST_URL="+srv.URL)
 			out, err := cmd.CombinedOutput()
 			if tc.wantFail {
@@ -72,7 +72,7 @@ func TestTrustCustomCA_FreshTransport(t *testing.T) {
 
 func runCATestChild(t *testing.T) {
 	if os.Getenv(caTestChildEnv) == "trust" {
-		require.NoError(t, trustCustomCA(zap.NewNop(), os.Getenv("CA_TEST_PATH")))
+		require.NoError(t, Trust(zap.NewNop(), os.Getenv("CA_TEST_PATH")))
 	}
 	// Same shape as the transport the KSM Go SDK builds for each request: no TLS config of its own.
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}, Timeout: 10 * time.Second}
@@ -82,17 +82,18 @@ func runCATestChild(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
-func TestTrustCustomCA_MissingFileIsNotAnError(t *testing.T) {
-	require.NoError(t, trustCustomCA(zap.NewNop(), filepath.Join(t.TempDir(), "absent.crt")))
+func TestTrust_MissingFileIsNotAnError(t *testing.T) {
+	require.NoError(t, Trust(zap.NewNop(), filepath.Join(t.TempDir(), "absent.crt")))
 }
 
-func TestTrustCustomCA_RejectsInvalidPEM(t *testing.T) {
+func TestTrust_RejectsInvalidPEM(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keeper-ca.crt")
 	require.NoError(t, os.WriteFile(path, []byte("not a certificate"), 0o600))
-	require.ErrorContains(t, trustCustomCA(zap.NewNop(), path), "no PEM certificates")
+	require.ErrorContains(t, Trust(zap.NewNop(), path), "no PEM certificates")
 }
 
-// newTestCA returns a CA certificate (PEM) and a server certificate for 127.0.0.1 signed by it.
+// newTestCA returns a CA certificate (PEM) and a server certificate for 127.0.0.1 and
+// sdkTestHost signed by it.
 func newTestCA(t *testing.T) ([]byte, tls.Certificate) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -117,6 +118,7 @@ func newTestCA(t *testing.T) ([]byte, tls.Certificate) {
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "127.0.0.1"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{sdkTestHost},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,

@@ -160,15 +160,19 @@ metrics:
 
 **Available metrics**:
 
-| Metric | Type | Description |
-|--------|------|-------------|
-| `keeper_injector_requests_total` | Counter | Total injection requests |
-| `keeper_injector_errors_total` | Counter | Total injection errors |
-| `keeper_injector_latency_seconds` | Histogram | Injection latency |
-| `keeper_sidecar_refresh_total` | Counter | Total secret refreshes |
-| `keeper_sidecar_refresh_errors_total` | Counter | Refresh errors |
-| `keeper_sidecar_secrets_fetched_total` | Counter | Total secrets fetched |
-| `keeper_sidecar_fetch_duration_seconds` | Histogram | Secret fetch duration |
+| Metric | Type | Where | Description |
+|--------|------|-------|-------------|
+| `keeper_injector_mutations_total` | Counter | webhook | Pod mutations, by namespace and result |
+| `keeper_injector_mutation_duration_seconds` | Histogram | webhook | Time spent mutating a pod |
+| `keeper_injector_secrets_injected` | Histogram | webhook | Secrets injected per pod |
+| `keeper_sidecar_secret_fetches_total` | Counter | sidecar | Secret fetches, by secret and result |
+| `keeper_sidecar_secret_fetch_duration_seconds` | Histogram | sidecar | Time spent fetching a secret from Keeper |
+| `keeper_sidecar_secrets_active` | Gauge | sidecar | Secrets written in the last cycle |
+| `keeper_sidecar_last_refresh_timestamp` | Gauge | sidecar | Unix time of the last fully successful refresh |
+| `keeper_sidecar_refresh_cycles_total` | Counter | sidecar | Refresh cycles, by result |
+
+The webhook serves its metrics on `metrics.port` (default 8080). Before 0.13.0 the webhook's
+`keeper_injector_*` metrics were not exposed.
 
 ### Grafana Dashboard
 

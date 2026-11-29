@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,7 +330,7 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 
 	// Try to fetch with retry
 	var data []byte
-	err := retry.WithRetry(ctx, retry.DefaultConfig(), func() error {
+	fetchOnce := func() error {
 		var fetchErr error
 
 		// Handle different fetch modes
@@ -379,6 +380,15 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 		}
 
 		return nil
+	}
+	err := retry.WithRetry(ctx, retry.DefaultConfig(), func() error {
+		// A reference that resolves to no record (or, in strict mode, several) won't
+		// change between attempts, so don't retry it.
+		fetchErr := fetchOnce()
+		if ksm.IsLookupError(fetchErr) {
+			return retry.Permanent(fetchErr)
+		}
+		return fetchErr
 	})
 
 	if err != nil {
@@ -397,8 +407,11 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 
 		// Classify: a missing/unmatched record is not the same as Keeper being unreachable.
 		reason := "keeper API unavailable"
-		if strings.Contains(err.Error(), "no record found") || strings.Contains(err.Error(), "no records match") {
-			reason = "secret not found (or no fields matched)"
+		switch {
+		case errors.Is(err, ksm.ErrAmbiguousRecord):
+			reason = "several records match (strict lookup)"
+		case errors.Is(err, ksm.ErrRecordNotFound):
+			reason = "secret not found"
 		}
 
 		// No cache available
@@ -574,8 +587,15 @@ func formatSecret(data map[string]interface{}, cfg SecretConfig) ([]byte, error)
 
 // formatAsEnv formats data as environment variable file
 func formatAsEnv(data map[string]interface{}) []byte {
+	// Sorted, so the file's bytes only change when a value does.
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	var result []byte
-	for k, v := range data {
+	for _, k := range keys {
+		v := data[k]
 		var value string
 		switch val := v.(type) {
 		case string:

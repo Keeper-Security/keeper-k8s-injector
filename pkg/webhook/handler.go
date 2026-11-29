@@ -40,6 +40,8 @@ type WebhookConfig struct {
 	DefaultAuthSecretName string
 	// DefaultRefreshInterval is the default refresh interval
 	DefaultRefreshInterval string
+	// DefaultFailOnError is the default for keeper.security/fail-on-error
+	DefaultFailOnError bool
 	// ExcludedNamespaces are namespaces where injection is disabled
 	ExcludedNamespaces []string
 	// CPURequest for sidecar container
@@ -58,6 +60,7 @@ func DefaultWebhookConfig() *WebhookConfig {
 		SidecarImage:           "keeper/injector-sidecar:latest",
 		SidecarImagePullPolicy: corev1.PullIfNotPresent,
 		DefaultRefreshInterval: "5m",
+		DefaultFailOnError:     true,
 		ExcludedNamespaces:     []string{"kube-system", "kube-public", "kube-node-lease"},
 		CPURequest:             "10m",
 		MemoryRequest:          "32Mi",
@@ -126,7 +129,11 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	}
 
 	// Parse injection configuration
-	injectionConfig, err := config.ParseAnnotations(pod)
+	injectionConfig, err := config.ParseAnnotationsWithDefaults(pod, config.Defaults{
+		KSMConfig:       m.config.DefaultAuthSecretName,
+		RefreshInterval: m.config.DefaultRefreshInterval,
+		FailOnError:     m.config.DefaultFailOnError,
+	})
 	if err != nil {
 		m.logger.Error("failed to parse annotations", zap.Error(err))
 		metrics.RecordMutation(req.Namespace, false, time.Since(startTime).Seconds(), 0)

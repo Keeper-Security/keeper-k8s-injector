@@ -51,6 +51,8 @@ kind-config.yaml
 # Test artifacts
 test/e2e/*.log
 test/ksm-config.b64
+.e2e-mitm-ca.crt
+.e2e-image.tar
 
 # KSM config files (credentials)
 config.base64

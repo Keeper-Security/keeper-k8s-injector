@@ -29,9 +29,6 @@ work and explicitly-deferred items.
   crashes the sidecar, but the sidecar does not yet actually send the signal to the application
   container on refresh (cross-container signaling needs the pod's `shareProcessNamespace`). Treated as
   not-yet-implemented in the docs.
-- **Helm chart values not consumed by the webhook.** `excludedNamespaces`, `defaults.*`,
-  `sidecarResources`, and `metrics.port` are rendered by the chart but the webhook never reads them
-  (the ConfigMap is unused). Wire these through the controller (flags/env) so the chart knobs take effect.
 - **Folder → K8s-Secret injection** (`FolderRef.InjectAsK8sSecret` / `K8sSecretNamePrefix`) is parsed
   but not wired into the webhook or sidecar; either implement or remove.
 

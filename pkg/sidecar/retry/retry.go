@@ -2,6 +2,7 @@ package retry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -25,7 +26,7 @@ func DefaultConfig() Config {
 }
 
 // WithRetry executes fn with exponential backoff retry logic.
-// Retries on any error, with delays: 200ms, 400ms, 800ms (capped at maxDelay).
+// Retries on any error except one marked with Permanent, with delays: 200ms, 400ms, 800ms (capped at maxDelay).
 //
 // Context cancellation is respected - returns immediately if ctx.Done().
 //
@@ -41,6 +42,10 @@ func WithRetry(ctx context.Context, cfg Config, fn func() error) error {
 		lastErr = fn()
 		if lastErr == nil {
 			return nil
+		}
+		var perm *permanentError
+		if errors.As(lastErr, &perm) {
+			return perm.err
 		}
 
 		// Don't sleep after last attempt
@@ -62,4 +67,18 @@ func WithRetry(ctx context.Context, cfg Config, fn func() error) error {
 	}
 
 	return fmt.Errorf("failed after %d attempts: %w", cfg.MaxAttempts, lastErr)
+}
+
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Permanent marks err as one that retrying cannot fix. WithRetry returns it (unwrapped)
+// immediately instead of retrying.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
 }
