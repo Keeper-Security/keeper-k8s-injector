@@ -173,3 +173,26 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("MaxDelay = %v, want 5s", cfg.MaxDelay)
 	}
 }
+
+func TestWithRetry_PermanentErrorNotRetried(t *testing.T) {
+	cause := errors.New("rejected")
+	callCount := 0
+
+	err := WithRetry(context.Background(), DefaultConfig(), func() error {
+		callCount++
+		return Permanent(cause)
+	})
+
+	if callCount != 1 {
+		t.Errorf("expected 1 call, got %d", callCount)
+	}
+	if err != cause {
+		t.Errorf("expected the unwrapped cause, got %v", err)
+	}
+}
+
+func TestPermanent_Nil(t *testing.T) {
+	if Permanent(nil) != nil {
+		t.Error("Permanent(nil) should be nil")
+	}
+}

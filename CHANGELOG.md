@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `keeper.security/auth-method: "oidc"`: the init and sidecar containers authenticate as a federated Keeper Secrets Manager client with the pod's projected ServiceAccount token. The federated config comes from the `keeper.security/ksm-config` Secret
+- `keeper.security/oidc-audience` (default `https://keepersecurity.com`) and `keeper.security/oidc-token-expiration` (default `3600` seconds, minimum `600`) annotations
+- A warning with advice when Keeper rejects a federated request. A 401/403 rejection is not retried
+
+### Changed
+
+- `auth-method: "oidc"` with env-var or K8s Secret injection is rejected with a message that names file injection as the supported mode
+
 ## [0.12.3] - 2026-11-28
 
 ### Fixed

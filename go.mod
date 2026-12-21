@@ -12,7 +12,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.41.1
 	github.com/aws/aws-sdk-go-v2/config v1.32.7
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.41.1
-	github.com/keeper-security/secrets-manager-go/core v1.7.0
+	github.com/keeper-security/secrets-manager-go/core v1.6.5-0.20261219061740-08234f079aa9
 	github.com/prometheus/client_golang v1.22.0
 	github.com/stretchr/testify v1.12.1
 	go.uber.org/zap v1.27.0

@@ -109,6 +109,87 @@ kubectl exec test-secrets -- cat /keeper/secrets/YOUR-SECRET-TITLE.json
 kubectl delete pod test-secrets
 ```
 
+## Federated (OIDC) authentication
+
+With `keeper.security/auth-method: "oidc"`, the init and sidecar containers authenticate to Keeper as a federated client with the pod's own ServiceAccount token instead of a key pair. The KSM config in the Secret holds no private key, and Keeper accepts a request only when the token was issued by your cluster for the ServiceAccount bound to the client. The token is sent with each request, encrypted; there is no token exchange.
+
+### 1. Create a federated client with Keeper Commander
+
+Find your cluster's OIDC issuer:
+
+```bash
+kubectl get --raw /.well-known/openid-configuration | jq -r .issuer
+# https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE
+```
+
+Add a client bound to that issuer and to the ServiceAccount the pod runs as:
+
+```bash
+keeper secrets-manager client add --app "My KSM App" --federated \
+  --oidc-issuer "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE" \
+  --oidc-subject "system:serviceaccount:default:my-app" \
+  --config-init b64
+```
+
+Commander writes the federated config to `federated-ksm-config.b64` and prints the token audience (`https://<Keeper host>`).
+
+### 2. Store the config in a Secret
+
+```bash
+kubectl create secret generic keeper-federated \
+  --from-file=config=federated-ksm-config.b64 \
+  --namespace default
+```
+
+### 3. Annotate the pod
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: my-app
+  annotations:
+    keeper.security/inject: "true"
+    keeper.security/auth-method: "oidc"
+    keeper.security/ksm-config: "keeper-federated"
+    keeper.security/secret: "YOUR-SECRET-TITLE"
+    # Optional. Must be https://<the hostname in the federated config>.
+    keeper.security/oidc-audience: "https://keepersecurity.com"
+    # Optional. Token lifetime in seconds (default 3600, minimum 600).
+    keeper.security/oidc-token-expiration: "3600"
+spec:
+  serviceAccountName: my-app
+  containers:
+    - name: app
+      image: busybox:latest
+      command: ["sleep", "3600"]
+```
+
+The webhook adds a projected ServiceAccount token volume (`keeper-oidc-token`) with that audience and lifetime, mounts it read-only at `/var/run/secrets/keeper.security/oidc` in the init and sidecar containers only, and sets `KSM_OIDC_TOKEN_FILE` to the token file. The kubelet rotates the token in place and the sidecar reads it before every request. No extra RBAC is needed.
+
+| Annotation | Default | Description |
+|------------|---------|-------------|
+| `keeper.security/oidc-audience` | `https://keepersecurity.com` | Token audience. Must be `https://` plus the `hostname` in the federated config, for example `https://keepersecurity.eu`. Keeper rejects any other audience |
+| `keeper.security/oidc-token-expiration` | `3600` | Token lifetime in seconds. Kubernetes requires at least `600` |
+
+### Requirements and limits
+
+- Keeper must reach the cluster's OIDC issuer and its JWKS over public HTTPS. EKS and GKE publish them by default. AKS needs its OIDC issuer enabled (`az aks update --enable-oidc-issuer ...`). kind, k3s and other private clusters need their discovery document and JWKS published at a public HTTPS URL that matches the issuer.
+- The subject is matched exactly, with no wildcards: one federated client per ServiceAccount (`system:serviceaccount:<namespace>:<serviceaccount>`).
+- File injection only. Env-var injection (`inject-env-vars`) and K8s Secret injection (`inject-as-k8s-secret`) fetch in the webhook at admission, before the pod's token exists, so the webhook rejects them with `auth-method: oidc`.
+
+### Troubleshooting
+
+The sidecar logs `Keeper rejected the federated (OIDC) request` with the server's message and advice. The token is never logged.
+
+| Server message | Cause |
+|----------------|-------|
+| `Token is invalid` | The audience is not `https://<Keeper host>`, or the client's issuer or subject does not match the token. Check that the subject is exactly `system:serviceaccount:<namespace>:<serviceaccount>` for the pod |
+| `Unable to verify token` | Keeper could not fetch the issuer's discovery document or JWKS over public HTTPS |
+| `Federated authentication is not available` | The Keeper environment does not have federated authentication enabled |
+
+See [examples/15-oidc-auth](examples/15-oidc-auth/) for a complete manifest.
+
 ## Examples
 
 Try these working examples to see the injector in action:
@@ -140,7 +221,7 @@ kubectl port-forward svc/hello-secrets 8080:80
 **Quick Links**:
 - [Installation Guide](docs/installation.md) - Get started in 5 minutes
 - [Configuration Reference](docs/configuration.md) - All annotations and settings
-- [Examples](examples/) - 14 working examples
+- [Examples](examples/) - 15 working examples
 - [Troubleshooting](docs/troubleshooting.md) - Common issues
 
 ## Annotation Examples

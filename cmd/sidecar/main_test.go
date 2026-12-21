@@ -56,3 +56,46 @@ func TestSecretEntryRoundTripsAllFields(t *testing.T) {
 		t.Errorf("K8sSecretNamespace dropped: %q", cfg.K8sSecretNamespace)
 	}
 }
+
+func TestOIDCConfigFromEnv(t *testing.T) {
+	t.Setenv("KSM_OIDC_TOKEN_FILE", "/var/run/secrets/keeper.security/oidc/token")
+	t.Setenv("KEEPER_OIDC_AUDIENCE", "https://keepersecurity.eu")
+	t.Setenv("POD_NAMESPACE", "team-a")
+	t.Setenv("POD_SERVICE_ACCOUNT", "app-sa")
+
+	cfg, err := oidcConfigFromEnv()
+	if err != nil {
+		t.Fatalf("oidcConfigFromEnv() error = %v", err)
+	}
+	if cfg.TokenPath != "/var/run/secrets/keeper.security/oidc/token" {
+		t.Errorf("TokenPath = %q", cfg.TokenPath)
+	}
+	if cfg.Audience != "https://keepersecurity.eu" {
+		t.Errorf("Audience = %q", cfg.Audience)
+	}
+	if cfg.Subject != "system:serviceaccount:team-a:app-sa" {
+		t.Errorf("Subject = %q", cfg.Subject)
+	}
+}
+
+func TestOIDCConfigFromEnvRequiresTokenFile(t *testing.T) {
+	t.Setenv("KSM_OIDC_TOKEN_FILE", "")
+
+	if _, err := oidcConfigFromEnv(); err == nil {
+		t.Fatal("expected an error when KSM_OIDC_TOKEN_FILE is not set")
+	}
+}
+
+func TestOIDCConfigFromEnvSubjectNeedsBothParts(t *testing.T) {
+	t.Setenv("KSM_OIDC_TOKEN_FILE", "/token")
+	t.Setenv("POD_NAMESPACE", "team-a")
+	t.Setenv("POD_SERVICE_ACCOUNT", "")
+
+	cfg, err := oidcConfigFromEnv()
+	if err != nil {
+		t.Fatalf("oidcConfigFromEnv() error = %v", err)
+	}
+	if cfg.Subject != "" {
+		t.Errorf("Subject = %q, want empty", cfg.Subject)
+	}
+}

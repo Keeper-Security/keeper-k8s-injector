@@ -85,6 +85,18 @@ Requires AKS with Workload Identity and ServiceAccount with Azure client-id anno
 
 **See [Cloud Authentication Guide](cloud-auth.md) for detailed setup instructions.**
 
+### Method 5: Federated (OIDC) with the pod's ServiceAccount token
+
+```yaml
+annotations:
+  keeper.security/auth-method: "oidc"
+  keeper.security/ksm-config: "keeper-federated"   # Secret with the federated KSM config
+  keeper.security/oidc-audience: "https://keepersecurity.com"  # optional
+  keeper.security/oidc-token-expiration: "3600"                # optional, seconds
+```
+
+The Secret holds a federated config (no private key) created with Keeper Commander. The init and sidecar containers send the pod's projected ServiceAccount token with each request. File injection only. See [Federated (OIDC) authentication](../README.md#federated-oidc-authentication) for setup and requirements.
+
 ---
 
 ## Annotation Reference
@@ -428,9 +440,19 @@ annotations:
 | Auth Method | Description | Cloud |
 |-------------|-------------|-------|
 | `"secret"` | K8s Secret (default) | Any |
+| `"oidc"` | Federated client with the pod's ServiceAccount token; config from the `ksm-config` Secret | Any cluster whose OIDC issuer is publicly reachable |
 | `"aws-secrets-manager"` | AWS Secrets Manager via IRSA | EKS |
 | `"gcp-secret-manager"` | GCP Secret Manager via Workload Identity | GKE |
 | `"azure-key-vault"` | Azure Key Vault via Workload Identity | AKS |
+
+#### Federated (OIDC) Annotations
+
+Used with `keeper.security/auth-method: "oidc"`; ignored otherwise.
+
+| Annotation | Default | Description |
+|------------|---------|-------------|
+| `keeper.security/oidc-audience` | `"https://keepersecurity.com"` | Audience of the projected ServiceAccount token. Must be `https://` plus the `hostname` in the federated config (for example `https://keepersecurity.eu`); Keeper rejects any other audience |
+| `keeper.security/oidc-token-expiration` | `"3600"` | Token lifetime in seconds. Minimum `600` |
 
 #### AWS Secrets Manager Annotations
 
