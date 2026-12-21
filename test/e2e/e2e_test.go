@@ -11,7 +11,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"testing"
 	"time"
 
@@ -145,7 +144,7 @@ func TestSimplePodInjection(t *testing.T) {
 		},
 	}
 
-	createdPod, err := clientset.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
+	_, err = clientset.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("Failed to create test pod: %v", err)
 	}
@@ -204,6 +203,126 @@ func TestSimplePodInjection(t *testing.T) {
 	t.Log("Injection test passed!")
 }
 
+// TestOIDCPodSpecMutation checks the pod spec the webhook produces for auth-method oidc: a
+// projected ServiceAccount token volume with the annotation's audience and lifetime, mounted
+// read-only in the init and sidecar containers only, and the token file env var. It needs no
+// Keeper account: the federated config is a placeholder for a host that does not resolve, and
+// the test only inspects the stored pod spec. (A live Keeper call needs a cluster whose OIDC
+// issuer is publicly reachable, which kind's is not.)
+func TestOIDCPodSpecMutation(t *testing.T) {
+	ctx := context.Background()
+
+	if _, err := clientset.AppsV1().Deployments("keeper-system").Get(ctx, "keeper-injector", metav1.GetOptions{}); err != nil {
+		t.Skipf("Injector not installed, skipping: %v", err)
+	}
+
+	authSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "keeper-federated-test", Namespace: namespace},
+		Data: map[string][]byte{
+			"config": []byte(`{"hostname":"keeper.invalid","clientId":"PLACEHOLDER","appKey":"PLACEHOLDER","authType":"oauth"}`),
+		},
+	}
+	if _, err := clientset.CoreV1().Secrets(namespace).Create(ctx, authSecret, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to create auth secret: %v", err)
+	}
+	defer clientset.CoreV1().Secrets(namespace).Delete(ctx, authSecret.Name, metav1.DeleteOptions{})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-oidc-pod",
+			Namespace: namespace,
+			Annotations: map[string]string{
+				"keeper.security/inject":                "true",
+				"keeper.security/auth-method":           "oidc",
+				"keeper.security/ksm-config":            authSecret.Name,
+				"keeper.security/oidc-audience":         "https://keeper.invalid",
+				"keeper.security/oidc-token-expiration": "1200",
+				"keeper.security/secret":                "test-secret",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:    "test",
+				Image:   "alpine:latest",
+				Command: []string{"sleep", "300"},
+			}},
+			RestartPolicy: corev1.RestartPolicyNever,
+		},
+	}
+	created, err := clientset.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("Failed to create test pod: %v", err)
+	}
+	defer clientset.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{})
+
+	var tokenVolume *corev1.Volume
+	for i := range created.Spec.Volumes {
+		if created.Spec.Volumes[i].Name == "keeper-oidc-token" {
+			tokenVolume = &created.Spec.Volumes[i]
+		}
+	}
+	if tokenVolume == nil || tokenVolume.Projected == nil || len(tokenVolume.Projected.Sources) != 1 {
+		t.Fatalf("projected token volume missing or malformed: %+v", tokenVolume)
+	}
+	sat := tokenVolume.Projected.Sources[0].ServiceAccountToken
+	if sat == nil {
+		t.Fatal("projected volume has no serviceAccountToken source")
+	}
+	if sat.Audience != "https://keeper.invalid" {
+		t.Errorf("audience = %q, want https://keeper.invalid", sat.Audience)
+	}
+	if sat.ExpirationSeconds == nil || *sat.ExpirationSeconds != 1200 {
+		t.Errorf("expirationSeconds = %v, want 1200", sat.ExpirationSeconds)
+	}
+	if sat.Path != "token" {
+		t.Errorf("path = %q, want token", sat.Path)
+	}
+
+	checkAgent := func(c corev1.Container) {
+		mounted := false
+		for _, vm := range c.VolumeMounts {
+			if vm.Name == "keeper-oidc-token" {
+				mounted = vm.MountPath == "/var/run/secrets/keeper.security/oidc" && vm.ReadOnly
+			}
+		}
+		if !mounted {
+			t.Errorf("%s: token volume not mounted read-only at /var/run/secrets/keeper.security/oidc", c.Name)
+		}
+		tokenFile := ""
+		for _, e := range c.Env {
+			if e.Name == "KSM_OIDC_TOKEN_FILE" {
+				tokenFile = e.Value
+			}
+		}
+		if tokenFile != "/var/run/secrets/keeper.security/oidc/token" {
+			t.Errorf("%s: KSM_OIDC_TOKEN_FILE = %q", c.Name, tokenFile)
+		}
+	}
+	agents := 0
+	for _, c := range created.Spec.InitContainers {
+		if c.Name == "keeper-secrets-init" {
+			checkAgent(c)
+			agents++
+		}
+	}
+	for _, c := range created.Spec.Containers {
+		switch c.Name {
+		case "keeper-secrets-sidecar":
+			checkAgent(c)
+			agents++
+		case "test":
+			for _, vm := range c.VolumeMounts {
+				if vm.Name == "keeper-oidc-token" {
+					t.Error("application container must not mount the token volume")
+				}
+			}
+		}
+	}
+	if agents != 2 {
+		t.Errorf("found %d injector containers, want init and sidecar", agents)
+	}
+}
+
 func TestNoInjectionWithoutAnnotation(t *testing.T) {
 	ctx := context.Background()
 
@@ -226,7 +345,7 @@ func TestNoInjectionWithoutAnnotation(t *testing.T) {
 		},
 	}
 
-	createdPod, err := clientset.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
+	_, err := clientset.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("Failed to create test pod: %v", err)
 	}

@@ -4,7 +4,10 @@ package ksm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"sync"
 
@@ -18,6 +21,9 @@ type Client struct {
 	logger      *zap.Logger
 	mu          sync.RWMutex
 	strictMatch bool
+	// oidcSubject is the subject the federated client should be bound to. It is used only to
+	// make rejection advice concrete. Empty for non-federated clients or when unknown.
+	oidcSubject string
 }
 
 // AuthMethod represents the authentication method to use
@@ -26,13 +32,15 @@ type AuthMethod string
 const (
 	// AuthMethodSecret uses a K8s Secret containing KSM config
 	AuthMethodSecret AuthMethod = "secret"
-	// AuthMethodOIDC uses OIDC token exchange with ServiceAccount tokens
+	// AuthMethodOIDC uses a federated KSM config (authType "oauth") and sends the pod's
+	// projected ServiceAccount token with every request. There is no token exchange.
 	AuthMethodOIDC AuthMethod = "oidc"
 )
 
 // Config holds the configuration for creating a KSM client
 type Config struct {
-	// ConfigJSON is the base64-decoded KSM configuration JSON (for AuthMethodSecret)
+	// ConfigJSON is the KSM configuration, JSON or base64-encoded JSON. For AuthMethodOIDC it
+	// must be a federated configuration (authType "oauth").
 	ConfigJSON string
 	// AuthMethod specifies how to authenticate with KSM
 	AuthMethod AuthMethod
@@ -44,14 +52,20 @@ type Config struct {
 	Logger *zap.Logger
 }
 
-// OIDCConfig holds OIDC authentication configuration
+// OIDCConfig holds federated (OIDC) authentication settings. Keeper holds the issuer binding
+// for the federated client, so no issuer is configured here.
 type OIDCConfig struct {
-	// TokenPath is the path to the ServiceAccount token (default: /var/run/secrets/kubernetes.io/serviceaccount/token)
+	// TokenPath is the file holding the projected ServiceAccount token. It is read before every
+	// request, so the token the kubelet rotates in place is always current. When empty, the SDK
+	// uses its own sources: the file named by KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN.
 	TokenPath string
-	// Audience is the expected audience for the token
+	// Audience is the audience the token was requested for. Optional; when set, a mismatch with
+	// https://<config hostname> is logged as a warning, because Keeper rejects any other audience.
 	Audience string
-	// IssuerURL is the OIDC issuer URL (if different from default)
-	IssuerURL string
+	// Subject is the subject the federated client should be bound to
+	// (system:serviceaccount:<namespace>:<serviceaccount>). Optional; used only in advice logged
+	// when Keeper rejects a request.
+	Subject string
 }
 
 // SecretData represents retrieved secret data
@@ -86,7 +100,7 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	// Handle different auth methods
 	switch cfg.AuthMethod {
 	case AuthMethodOIDC:
-		return nil, fmt.Errorf("OIDC authentication is not yet supported - requires Keeper backend support for OIDC token exchange. Use ksm-config with a K8s Secret containing your KSM configuration instead")
+		return newOIDCClient(cfg)
 
 	case AuthMethodSecret, "":
 		// Default: use config JSON from K8s Secret
@@ -117,6 +131,132 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	default:
 		return nil, fmt.Errorf("unknown auth method: %s", cfg.AuthMethod)
 	}
+}
+
+// newOIDCClient builds a client for a federated (OIDC) KSM config. The config has a clientId
+// and appKey but no private key; the SDK sends the OIDC token, encrypted with the request's
+// transmission key, on every request instead of signing it.
+func newOIDCClient(cfg Config) (*Client, error) {
+	if cfg.ConfigJSON == "" {
+		return nil, fmt.Errorf("ConfigJSON is required for oidc auth method: put the federated KSM config in the Secret named by keeper.security/ksm-config")
+	}
+	oidcCfg := OIDCConfig{}
+	if cfg.OIDCConfig != nil {
+		oidcCfg = *cfg.OIDCConfig
+	}
+
+	options := &ksm.ClientOptions{
+		Config: ksm.NewMemoryKeyValueStorage(cfg.ConfigJSON),
+	}
+	if oidcCfg.TokenPath != "" {
+		options.OidcTokenFunc = tokenFileFunc(oidcCfg.TokenPath)
+	}
+
+	sm := ksm.NewSecretsManager(options)
+	if sm == nil {
+		return nil, fmt.Errorf("failed to initialize KSM client: invalid federated (OIDC) configuration (it needs authType \"oauth\", clientId and appKey)")
+	}
+	if !sm.IsOidcConfig() {
+		return nil, fmt.Errorf("auth-method oidc requires a federated KSM config (authType \"oauth\"), but the config in the ksm-config Secret is a key-pair config: create a federated client with Keeper Commander and store its config, or use auth-method secret")
+	}
+
+	if oidcCfg.Audience != "" {
+		expected := "https://" + ksm.GetServerHostname("", sm.Config)
+		if oidcCfg.Audience != expected {
+			cfg.Logger.Warn("OIDC token audience does not match the Keeper host in the federated config; Keeper will reject the token",
+				zap.String("audience", oidcCfg.Audience),
+				zap.String("expectedAudience", expected),
+				zap.String("hint", "set keeper.security/oidc-audience to "+expected))
+		}
+	}
+
+	return &Client{
+		sm:          sm,
+		logger:      cfg.Logger,
+		strictMatch: cfg.StrictMatch,
+		oidcSubject: oidcCfg.Subject,
+	}, nil
+}
+
+// tokenFileFunc returns an OidcTokenFunc that reads the token file on every call, so the token
+// the kubelet rotates in place is picked up on the next request. Errors name the file but
+// never include its content.
+func tokenFileFunc(path string) func() (string, error) {
+	return func() (string, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("OIDC token file %s does not exist (is the projected ServiceAccount token volume mounted?)", path)
+			}
+			return "", fmt.Errorf("OIDC token file %s cannot be opened", path)
+		}
+		defer func() { _ = f.Close() }()
+		data, err := io.ReadAll(io.LimitReader(f, ksm.OidcTokenMaxLength+1))
+		if err != nil {
+			return "", fmt.Errorf("OIDC token file %s cannot be read", path)
+		}
+		if len(data) > ksm.OidcTokenMaxLength {
+			return "", fmt.Errorf("OIDC token file %s is larger than %d bytes", path, ksm.OidcTokenMaxLength)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+}
+
+// oidcAdvice returns operator guidance for a Keeper rejection of a federated request, keyed by
+// the server's message. subject is the expected client subject, or empty if unknown.
+func oidcAdvice(serverMessage, subject string) string {
+	if subject == "" {
+		subject = "system:serviceaccount:<namespace>:<serviceaccount>"
+	}
+	switch serverMessage {
+	case "Token is invalid":
+		return "check that keeper.security/oidc-audience is https://<the hostname in the federated config>, " +
+			"that the federated client's issuer is this cluster's OIDC issuer, " +
+			"and that its subject is exactly " + subject + " (the pod's namespace and ServiceAccount; no wildcards)"
+	case "Unable to verify token":
+		return "Keeper could not reach this cluster's OIDC issuer: the issuer's discovery document " +
+			"(/.well-known/openid-configuration) and its JWKS must be reachable from the internet over public HTTPS"
+	case "Federated authentication is not available":
+		return "this Keeper environment does not have federated authentication enabled"
+	default:
+		return "check the federated client in Keeper (issuer, subject " + subject + ") and keeper.security/oidc-audience"
+	}
+}
+
+// IsOIDCRejection reports whether err is Keeper refusing a federated (OIDC) request with HTTP
+// 401 or 403. The token, issuer, subject or audience is wrong, so retrying the same token
+// cannot succeed. A 5xx reply (including 500 "Unable to verify token", which can be a
+// transient JWKS fetch failure), throttling and network errors are not rejections.
+func IsOIDCRejection(err error) bool {
+	var oidcErr *ksm.OidcRequestError
+	if !errors.As(err, &oidcErr) || oidcErr.Err == nil {
+		return false
+	}
+	return oidcErr.Err.StatusCode == 401 || oidcErr.Err.StatusCode == 403
+}
+
+// LogOIDCRejection logs advice, as a warning, when err is a Keeper reply to a federated
+// request. Call it once per failed fetch, after any retries. It never logs the token: the
+// SDK's error carries only the server reply and the token source.
+func (c *Client) LogOIDCRejection(err error) {
+	var oidcErr *ksm.OidcRequestError
+	if c == nil || err == nil || !errors.As(err, &oidcErr) {
+		return
+	}
+	fields := []zap.Field{zap.String("tokenSource", oidcErr.TokenSource)}
+	serverMessage := ""
+	if oidcErr.Err != nil {
+		serverMessage = oidcErr.Err.Message
+		fields = append(fields,
+			zap.Int("status", oidcErr.Err.StatusCode),
+			zap.String("resultCode", oidcErr.Err.ResultCode),
+			zap.String("serverMessage", serverMessage))
+	}
+	if c.oidcSubject != "" {
+		fields = append(fields, zap.String("expectedSubject", c.oidcSubject))
+	}
+	fields = append(fields, zap.String("advice", oidcAdvice(serverMessage, c.oidcSubject)))
+	c.logger.Warn("Keeper rejected the federated (OIDC) request", fields...)
 }
 
 // GetSecretByTitle retrieves a secret by its title

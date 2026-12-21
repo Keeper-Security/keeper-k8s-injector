@@ -213,6 +213,12 @@ func (m *PodMutator) mutatePod(ctx context.Context, pod *corev1.Pod, cfg *config
 		pod.Spec.Volumes = append(pod.Spec.Volumes, caCertVolume)
 	}
 
+	// Federated (OIDC) auth: the kubelet projects a ServiceAccount token with Keeper's audience
+	// and rotates it in place. Only the init and sidecar containers mount it.
+	if cfg.AuthMethod == config.AuthMethodOIDC {
+		pod.Spec.Volumes = append(pod.Spec.Volumes, buildOIDCTokenVolume(cfg))
+	}
+
 	// Add volume mount to all existing containers
 	secretsVolumeMount := corev1.VolumeMount{
 		Name:      "keeper-secrets",
@@ -269,7 +275,8 @@ func (m *PodMutator) mutatePod(ctx context.Context, pod *corev1.Pod, cfg *config
 
 // buildAgentEnv builds the environment for the init/sidecar containers.
 // KEEPER_AUTH_CONFIG (the K8s Secret holding the KSM config) is injected only for
-// K8s-Secret auth. For cloud auth methods the sidecar fetches the config from the cloud
+// K8s-Secret and oidc auth; for oidc it holds the federated config, and the token file and
+// audience are added too. For cloud auth methods the sidecar fetches the config from the cloud
 // provider itself; injecting a SecretKeyRef with an empty secret name would make the API
 // server reject the pod, so it must be omitted.
 func (m *PodMutator) buildAgentEnv(cfg *config.InjectionConfig, configJSON string) []corev1.EnvVar {
@@ -281,7 +288,7 @@ func (m *PodMutator) buildAgentEnv(cfg *config.InjectionConfig, configJSON strin
 			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
 		}},
 	}
-	if cfg.AuthMethod == "" || cfg.AuthMethod == "secret" {
+	if cfg.AuthMethod == "" || cfg.AuthMethod == "secret" || cfg.AuthMethod == config.AuthMethodOIDC {
 		env = append(env, corev1.EnvVar{
 			Name: "KEEPER_AUTH_CONFIG",
 			ValueFrom: &corev1.EnvVarSource{
@@ -294,27 +301,23 @@ func (m *PodMutator) buildAgentEnv(cfg *config.InjectionConfig, configJSON strin
 			},
 		})
 	}
+	if cfg.AuthMethod == config.AuthMethodOIDC {
+		env = append(env,
+			corev1.EnvVar{Name: config.EnvOIDCTokenFile, Value: config.OIDCTokenFile},
+			corev1.EnvVar{Name: config.EnvOIDCAudience, Value: oidcAudience(cfg)},
+			// The expected client subject is system:serviceaccount:<namespace>:<serviceaccount>;
+			// the sidecar uses it to make rejection advice concrete.
+			corev1.EnvVar{Name: config.EnvPodServiceAccount, ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.serviceAccountName"},
+			}},
+		)
+	}
 	return env
 }
 
 // buildInitContainer creates the init container spec
 func (m *PodMutator) buildInitContainer(cfg *config.InjectionConfig, configJSON string) corev1.Container {
-	volumeMounts := []corev1.VolumeMount{
-		{
-			Name:      "keeper-secrets",
-			MountPath: config.DefaultSecretsPath,
-		},
-	}
-
-	// Add CA cert volume mount if configured
-	if cfg.CACertSecret != "" || cfg.CACertConfigMap != "" {
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{
-			Name:      "keeper-ca-cert",
-			MountPath: "/usr/local/share/ca-certificates/keeper-ca.crt",
-			SubPath:   "ca.crt",
-			ReadOnly:  true,
-		})
-	}
+	volumeMounts := m.buildVolumeMounts(cfg)
 
 	return corev1.Container{
 		Name:            "keeper-secrets-init",
@@ -412,7 +415,47 @@ func (m *PodMutator) buildVolumeMounts(cfg *config.InjectionConfig) []corev1.Vol
 		})
 	}
 
+	if cfg.AuthMethod == config.AuthMethodOIDC {
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      config.OIDCTokenVolumeName,
+			MountPath: config.OIDCTokenMountPath,
+			ReadOnly:  true,
+		})
+	}
+
 	return mounts
+}
+
+// buildOIDCTokenVolume returns the projected ServiceAccount token volume for oidc auth.
+func buildOIDCTokenVolume(cfg *config.InjectionConfig) corev1.Volume {
+	audience := oidcAudience(cfg)
+	expiration := cfg.OIDCTokenExpiration
+	if expiration == 0 {
+		expiration = config.DefaultOIDCTokenExpiration
+	}
+	return corev1.Volume{
+		Name: config.OIDCTokenVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{{
+					ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+						Audience:          audience,
+						ExpirationSeconds: &expiration,
+						Path:              "token",
+					},
+				}},
+			},
+		},
+	}
+}
+
+// oidcAudience returns the projected token audience, falling back to the default when the
+// config was not built by config.ParseAnnotations.
+func oidcAudience(cfg *config.InjectionConfig) string {
+	if cfg.OIDCAudience == "" {
+		return config.DefaultOIDCAudience
+	}
+	return cfg.OIDCAudience
 }
 
 // buildResourceRequirements creates resource requirements for containers

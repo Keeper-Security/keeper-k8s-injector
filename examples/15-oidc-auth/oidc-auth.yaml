@@ -1,0 +1,95 @@
+# ============================================================================
+# Federated (OIDC) Authentication - Keeper K8s Injector Demo
+# ============================================================================
+#
+# The init and sidecar containers authenticate to Keeper with the pod's
+# projected ServiceAccount token. The KSM config holds no private key.
+#
+# QUICK START:
+#   1. Create a federated client bound to this cluster's issuer and to
+#      system:serviceaccount:default:oidc-demo (see README.md)
+#   2. kubectl create secret generic keeper-federated \
+#        --from-file=config=federated-ksm-config.b64
+#   3. Replace "demo-secret" below with a record title from your KSM app
+#   4. kubectl apply -f oidc-auth.yaml
+#   5. kubectl logs deployment/oidc-demo -c app
+#
+# WHAT'S INCLUDED:
+#   - ServiceAccount: The identity Keeper trusts (subject of the token)
+#   - Deployment: App that reads a secret file written by the injector
+#
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# ServiceAccount
+# ----------------------------------------------------------------------------
+# The federated client's subject must be exactly
+# system:serviceaccount:<namespace>:<name>, here system:serviceaccount:default:oidc-demo.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: oidc-demo
+  namespace: default
+
+---
+# ----------------------------------------------------------------------------
+# Deployment
+# ----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oidc-demo
+  namespace: default
+  labels:
+    app: oidc-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oidc-demo
+  template:
+    metadata:
+      labels:
+        app: oidc-demo
+      annotations:
+        keeper.security/inject: "true"
+
+        # Federated client: the config comes from this Secret, the token from a
+        # projected ServiceAccount token volume the webhook adds.
+        keeper.security/auth-method: "oidc"
+        keeper.security/ksm-config: "keeper-federated"
+
+        # Must be https://<the hostname in the federated config>.
+        # Examples: https://keepersecurity.com, https://keepersecurity.eu
+        keeper.security/oidc-audience: "https://keepersecurity.com"
+
+        # Token lifetime in seconds (default 3600, minimum 600). The kubelet
+        # rotates the token before it expires; the sidecar reads it on every request.
+        keeper.security/oidc-token-expiration: "3600"
+
+        # File injection only (env-var and K8s Secret injection are not
+        # supported with oidc).
+        keeper.security/secret: "demo-secret"
+        keeper.security/refresh-interval: "5m"
+    spec:
+      serviceAccountName: oidc-demo
+      containers:
+        - name: app
+          image: busybox:latest
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                echo "--- $(date) ---"
+                cat /keeper/secrets/demo-secret.json
+                echo
+                sleep 30
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi

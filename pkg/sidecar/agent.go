@@ -86,9 +86,10 @@ type AgentConfig struct {
 	FailOnError     bool
 	StrictLookup    bool
 	RefreshSignal   string
-	KSMConfig       string // Base64-encoded KSM config (for secret auth)
-	AuthMethod      string // Auth method: "secret" (default) or "oidc"
-	HealthPort      int    // Health/metrics server port (0 = 8080)
+	KSMConfig       string          // Base64-encoded KSM config (for secret auth; the federated config for oidc)
+	AuthMethod      string          // Auth method: "secret" (default) or "oidc"
+	OIDC            *ksm.OIDCConfig // Token file and advice settings (for oidc)
+	HealthPort      int             // Health/metrics server port (0 = 8080)
 	Logger          *zap.Logger
 
 	// K8s Secret rotation (v0.9.0)
@@ -158,6 +159,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		AuthMethod:  authMethod,
 		StrictMatch: a.config.StrictLookup,
 		Logger:      a.logger,
+	}
+	if authMethod == ksm.AuthMethodOIDC {
+		ksmCfg.OIDCConfig = a.config.OIDC
 	}
 
 	client, err := ksm.NewClient(ctx, ksmCfg)
@@ -267,6 +271,7 @@ func (a *Agent) fetchAllSecrets(ctx context.Context) error {
 		startTime := time.Now()
 		count, err := a.fetchSecretsFromFolder(ctx, folderCfg)
 		if err != nil {
+			a.ksmClient.LogOIDCRejection(err)
 			a.logger.Error("failed to fetch secrets from folder",
 				zap.String("folder", folderLabel(folderCfg)),
 				zap.Error(err))
@@ -327,9 +332,9 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 		zap.String("notation", cfg.Notation),
 		zap.Bool("isFile", cfg.IsFile))
 
-	// Try to fetch with retry
+	// One fetch attempt; retried below
 	var data []byte
-	err := retry.WithRetry(ctx, retry.DefaultConfig(), func() error {
+	fetch := func() error {
 		var fetchErr error
 
 		// Handle different fetch modes
@@ -379,9 +384,15 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 		}
 
 		return nil
-	})
+	}
 
+	// Try to fetch with retry. A federated (OIDC) rejection is not retried: the same token
+	// would be rejected again.
+	err := retry.WithRetry(ctx, retry.DefaultConfig(), func() error {
+		return permanentIfRejected(fetch())
+	})
 	if err != nil {
+		a.ksmClient.LogOIDCRejection(err)
 		key := cfg.cacheKey()
 		// All retries failed - try cache (keyed per-entry by output path)
 		if cached, ok := a.secretCache.Get(key); ok {
@@ -399,6 +410,8 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 		reason := "keeper API unavailable"
 		if strings.Contains(err.Error(), "no record found") || strings.Contains(err.Error(), "no records match") {
 			reason = "secret not found (or no fields matched)"
+		} else if ksm.IsOIDCRejection(err) {
+			reason = "keeper rejected the federated (OIDC) request"
 		}
 
 		// No cache available
@@ -420,6 +433,15 @@ func (a *Agent) fetchSecret(ctx context.Context, cfg SecretConfig) error {
 
 	// Write to file
 	return a.writeSecretFile(cfg.Path, data)
+}
+
+// permanentIfRejected marks a Keeper rejection of a federated (OIDC) request (401/403) as
+// permanent so it is not retried. 5xx replies, throttling and network errors are retried.
+func permanentIfRejected(err error) error {
+	if ksm.IsOIDCRejection(err) {
+		return retry.Permanent(err)
+	}
+	return err
 }
 
 // fetchSecretsFromFolder fetches all secrets from a folder

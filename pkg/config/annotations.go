@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -27,6 +28,10 @@ const (
 	// AnnotationHealthPort sets the port of the sidecar's health/metrics server (default 8080).
 	AnnotationHealthPort = AnnotationPrefix + "health-port"
 	AnnotationAuthMethod = AnnotationPrefix + "auth-method"
+
+	// Federated (OIDC) authentication annotations, used with auth-method: oidc
+	AnnotationOIDCAudience        = AnnotationPrefix + "oidc-audience"         // Audience of the projected ServiceAccount token
+	AnnotationOIDCTokenExpiration = AnnotationPrefix + "oidc-token-expiration" // Token lifetime in seconds
 
 	// Folder annotations
 	AnnotationFolder     = AnnotationPrefix + "folder"      // Folder path (e.g., "Production/Databases")
@@ -71,6 +76,36 @@ const (
 	DefaultFailOnError     = "true"
 	DefaultInitOnly        = "false"
 	DefaultStrictLookup    = "false"
+
+	// AuthMethodOIDC authenticates as a federated KSM client with the pod's projected
+	// ServiceAccount token.
+	AuthMethodOIDC = "oidc"
+	// DefaultOIDCAudience is the token audience for the US Keeper region. Keeper accepts only
+	// https://<the federated config's hostname>.
+	DefaultOIDCAudience = "https://keepersecurity.com"
+	// DefaultOIDCTokenExpiration is the projected token lifetime in seconds.
+	DefaultOIDCTokenExpiration int64 = 3600
+	// MinOIDCTokenExpiration is the shortest lifetime Kubernetes accepts for a projected token.
+	MinOIDCTokenExpiration int64 = 600
+	// MaxOIDCTokenExpiration is the longest lifetime Kubernetes accepts for a projected token (2^32).
+	MaxOIDCTokenExpiration int64 = 1 << 32
+
+	// OIDCTokenVolumeName is the projected ServiceAccount token volume the webhook adds for oidc.
+	OIDCTokenVolumeName = "keeper-oidc-token"
+	// OIDCTokenMountPath is where the init and sidecar containers mount that volume.
+	OIDCTokenMountPath = "/var/run/secrets/keeper.security/oidc"
+	// OIDCTokenFile is the token file inside the mount.
+	OIDCTokenFile = OIDCTokenMountPath + "/token"
+
+	// EnvOIDCTokenFile names the token file for the init and sidecar containers. It is the
+	// variable the KSM Go SDK reads (core.EnvOidcTokenFile).
+	EnvOIDCTokenFile = "KSM_OIDC_TOKEN_FILE"
+	// EnvOIDCAudience carries the token audience to the sidecar, which warns when it does not
+	// match the federated config's hostname.
+	EnvOIDCAudience = "KEEPER_OIDC_AUDIENCE"
+	// EnvPodServiceAccount carries the pod's ServiceAccount name (downward API) to the sidecar,
+	// for the expected subject in rejection advice.
+	EnvPodServiceAccount = "POD_SERVICE_ACCOUNT"
 
 	// KeeperNotationPrefix is the URI scheme for Keeper notation
 	KeeperNotationPrefix = "keeper://"
@@ -137,8 +172,12 @@ type InjectionConfig struct {
 	HealthPort int
 	// AuthSecretNamespace is the namespace of the auth secret (defaults to pod namespace)
 	AuthSecretNamespace string
-	// AuthMethod: "secret" or "oidc"
+	// AuthMethod: "secret", "oidc", "aws-secrets-manager", "gcp-secret-manager" or "azure-key-vault"
 	AuthMethod string
+	// OIDCAudience is the audience of the projected ServiceAccount token (auth-method oidc only)
+	OIDCAudience string
+	// OIDCTokenExpiration is the projected token lifetime in seconds (auth-method oidc only)
+	OIDCTokenExpiration int64
 	// RefreshInterval for sidecar rotation (e.g., "5m", "1h")
 	RefreshInterval string
 	// InitOnly if true, only use init container (no sidecar)
@@ -214,12 +253,17 @@ func ParseAnnotations(pod *corev1.Pod) (*InjectionConfig, error) {
 	}
 	if authMethod, ok := annotations[AnnotationAuthMethod]; ok {
 		switch authMethod {
-		case "", "secret", "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault":
+		case "", "secret", AuthMethodOIDC, "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault":
 			config.AuthMethod = authMethod
 		default:
 			// Reject at admission with a clear message instead of letting the sidecar
 			// CrashLoopBackOff later with "unknown auth method".
-			return nil, fmt.Errorf("invalid %s %q (valid: secret, aws-secrets-manager, gcp-secret-manager, azure-key-vault)", AnnotationAuthMethod, authMethod)
+			return nil, fmt.Errorf("invalid %s %q (valid: secret, oidc, aws-secrets-manager, gcp-secret-manager, azure-key-vault)", AnnotationAuthMethod, authMethod)
+		}
+	}
+	if config.AuthMethod == AuthMethodOIDC {
+		if err := parseOIDCAnnotations(annotations, config); err != nil {
+			return nil, err
 		}
 	}
 
@@ -383,6 +427,9 @@ func ParseAnnotations(pod *corev1.Pod) (*InjectionConfig, error) {
 	if config.AuthSecretName == "" && config.AuthMethod == "secret" {
 		return nil, fmt.Errorf("ksm-config annotation required when using secret auth method")
 	}
+	if config.AuthSecretName == "" && config.AuthMethod == AuthMethodOIDC {
+		return nil, fmt.Errorf("ksm-config annotation required when using oidc auth method (the Secret holds the federated KSM config)")
+	}
 	for _, s := range config.Secrets {
 		if err := ValidateOutputPath(s.Path); err != nil {
 			return nil, fmt.Errorf("secret %q: %w", s.Name, err)
@@ -395,6 +442,42 @@ func ParseAnnotations(pod *corev1.Pod) (*InjectionConfig, error) {
 	}
 
 	return config, nil
+}
+
+// parseOIDCAnnotations reads and validates the federated (OIDC) annotations.
+func parseOIDCAnnotations(annotations map[string]string, config *InjectionConfig) error {
+	config.OIDCAudience = DefaultOIDCAudience
+	if v, ok := annotations[AnnotationOIDCAudience]; ok {
+		audience := strings.TrimSpace(v)
+		if err := validateOIDCAudience(audience); err != nil {
+			return fmt.Errorf("invalid %s %q: %w", AnnotationOIDCAudience, v, err)
+		}
+		config.OIDCAudience = audience
+	}
+
+	config.OIDCTokenExpiration = DefaultOIDCTokenExpiration
+	if v, ok := annotations[AnnotationOIDCTokenExpiration]; ok {
+		seconds, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || seconds < MinOIDCTokenExpiration || seconds > MaxOIDCTokenExpiration {
+			return fmt.Errorf("invalid %s %q: must be a number of seconds from %d to %d", AnnotationOIDCTokenExpiration, v, MinOIDCTokenExpiration, MaxOIDCTokenExpiration)
+		}
+		config.OIDCTokenExpiration = seconds
+	}
+	return nil
+}
+
+// validateOIDCAudience checks that the audience has the form Keeper accepts: https://<host>,
+// with no path, query or fragment.
+func validateOIDCAudience(audience string) error {
+	u, err := url.Parse(audience)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return fmt.Errorf("must be https://<the hostname in the federated KSM config>, for example %s or https://keepersecurity.eu", DefaultOIDCAudience)
+	}
+	if u.Path == "/" {
+		return fmt.Errorf("must not end with a slash; Keeper compares the audience exactly")
+	}
+	return nil
 }
 
 // ValidateOutputPath rejects output paths outside DefaultSecretsPath. The init container

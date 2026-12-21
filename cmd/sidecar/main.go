@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/keeper-security/keeper-k8s-injector/pkg/config"
+	"github.com/keeper-security/keeper-k8s-injector/pkg/ksm"
 	"github.com/keeper-security/keeper-k8s-injector/pkg/sidecar"
 	"github.com/keeper-security/keeper-k8s-injector/pkg/sidecar/cloud"
 	"go.uber.org/zap"
@@ -26,7 +28,7 @@ type secretsConfig struct {
 	FailOnError   bool          `json:"failOnError"`
 	StrictLookup  bool          `json:"strictLookup"`
 	RefreshSignal string        `json:"refreshSignal"`
-	AuthMethod    string        `json:"authMethod,omitempty"` // "secret", "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault"
+	AuthMethod    string        `json:"authMethod,omitempty"` // "secret", "oidc", "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault"
 
 	// Cloud provider configuration
 	AWSSecretID     string `json:"awsSecretId,omitempty"`
@@ -124,6 +126,7 @@ func main() {
 
 	// Get KSM auth config from cloud provider or K8s Secret
 	var ksmConfig string
+	var oidcCfg *ksm.OIDCConfig
 	var err error
 
 	switch cfg.AuthMethod {
@@ -167,10 +170,26 @@ func main() {
 		}
 		logger.Debug("using KSM config from Kubernetes Secret")
 
+	case "oidc":
+		// Federated client: the config (authType "oauth") comes from the K8s Secret like
+		// secret auth; the pod's projected ServiceAccount token authenticates each request.
+		ksmConfig = os.Getenv("KEEPER_AUTH_CONFIG")
+		if ksmConfig == "" {
+			logger.Fatal("KEEPER_AUTH_CONFIG environment variable not set")
+		}
+		oidcCfg, err = oidcConfigFromEnv()
+		if err != nil {
+			logger.Fatal("invalid OIDC configuration", zap.Error(err))
+		}
+		logger.Info("using federated (OIDC) authentication with the projected ServiceAccount token",
+			zap.String("tokenFile", oidcCfg.TokenPath),
+			zap.String("audience", oidcCfg.Audience),
+			zap.String("expectedSubject", oidcCfg.Subject))
+
 	default:
 		logger.Fatal("unknown auth method",
 			zap.String("authMethod", cfg.AuthMethod),
-			zap.Strings("supported", []string{"secret", "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault"}))
+			zap.Strings("supported", []string{"secret", "oidc", "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault"}))
 	}
 
 	// Validate KSM config format before use
@@ -222,6 +241,7 @@ func main() {
 		RefreshSignal:   cfg.RefreshSignal,
 		KSMConfig:       ksmConfig,
 		AuthMethod:      cfg.AuthMethod,
+		OIDC:            oidcCfg,
 		HealthPort:      healthPort,
 		Logger:          logger,
 
@@ -241,6 +261,26 @@ func main() {
 	}
 
 	logger.Info("agent completed successfully")
+}
+
+// oidcConfigFromEnv reads the federated (OIDC) settings the webhook sets on the init and
+// sidecar containers. Only the token file is required; the audience and ServiceAccount name
+// make warnings and rejection advice concrete.
+func oidcConfigFromEnv() (*ksm.OIDCConfig, error) {
+	tokenPath := strings.TrimSpace(os.Getenv(config.EnvOIDCTokenFile))
+	if tokenPath == "" {
+		return nil, fmt.Errorf("%s is not set: it must name the projected ServiceAccount token file (the webhook sets it to %s)", config.EnvOIDCTokenFile, config.OIDCTokenFile)
+	}
+	oidcCfg := &ksm.OIDCConfig{
+		TokenPath: tokenPath,
+		Audience:  strings.TrimSpace(os.Getenv(config.EnvOIDCAudience)),
+	}
+	namespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	serviceAccount := strings.TrimSpace(os.Getenv(config.EnvPodServiceAccount))
+	if namespace != "" && serviceAccount != "" {
+		oidcCfg.Subject = "system:serviceaccount:" + namespace + ":" + serviceAccount
+	}
+	return oidcCfg, nil
 }
 
 // customCACertPath is where the webhook mounts the CA from keeper.security/ca-cert-secret or

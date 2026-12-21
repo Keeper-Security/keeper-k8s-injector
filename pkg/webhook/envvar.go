@@ -97,6 +97,10 @@ func (m *PodMutator) createKSMClient(ctx context.Context, namespace string, cfg 
 	switch cfg.AuthMethod {
 	case "aws-secrets-manager", "gcp-secret-manager", "azure-key-vault":
 		return nil, fmt.Errorf("auth-method %q is not supported with env-var or K8s-Secret injection (these fetch at admission time and require K8s-Secret auth via keeper.security/ksm-config); use file-based injection with cloud auth instead", cfg.AuthMethod)
+	case config.AuthMethodOIDC:
+		// The OIDC token is the pod's own projected ServiceAccount token, which exists only once
+		// the pod runs. The webhook has no token for the pod at admission time.
+		return nil, fmt.Errorf("auth-method oidc is not supported with env-var or K8s-Secret injection yet: these fetch from Keeper in the webhook at admission time, before the pod's ServiceAccount token exists. Use file injection (the init and sidecar containers authenticate with the pod's token), or auth-method secret for env-var and K8s-Secret injection")
 	}
 
 	// Fetch auth secret from K8s
